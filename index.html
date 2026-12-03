@@ -150,7 +150,11 @@ function renderMore(){
     frag.appendChild(d);
   }
   shown += PAGE; $('list').appendChild(frag);
-  if (!filtered.length) $('list').innerHTML = '<div style="padding:12px;color:var(--dim)">No channels.</div>';
+  if (!filtered.length) {
+    const why = !channels.length ? 'This playlist is empty.' : 'No channels match the search / group / ★ only filters.';
+    $('list').innerHTML = `<div style="padding:12px;color:var(--dim)">${why} <button id="resetF">Show all</button></div>`;
+    $('resetF').onclick = () => { $('q').value = ''; $('group').value = ''; $('favOnly').checked = false; applyFilter(); };
+  }
   if (shown < filtered.length) {
     const b = document.createElement('button'); b.id = 'more';
     b.textContent = `Show more (${filtered.length - shown} left)`; b.onclick = renderMore; $('list').appendChild(b);
@@ -262,6 +266,8 @@ $('vlc').onclick = () => { if (!current) return;
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
   a.download = current.name.replace(/[^\w ]+/g, '').trim() + '.m3u'; a.click(); };
 
+// Browsers can restore old filter values on reload; start clean.
+$('q').value = ''; $('favOnly').checked = false;
 const saved = store.get('source', null);
 if (saved && [...$('source').options].some(o => o.value === saved)) $('source').value = saved;
 load(saved || $('source').value);
