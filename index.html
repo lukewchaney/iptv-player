@@ -26,6 +26,13 @@
   #info { padding:10px; background:var(--panel); border-top:1px solid var(--line); display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   #status { color:var(--dim); flex:1; min-width:200px; }
   #status.err { color:#ff7b72; }
+  dialog { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:10px; width:min(460px, calc(100vw - 32px)); }
+  dialog::backdrop { background:#0009; }
+  dialog label { display:block; margin:10px 0 4px; color:var(--dim); }
+  dialog input { width:100%; }
+  dialog .row { display:flex; gap:8px; margin-top:14px; flex-wrap:wrap; }
+  dialog p { color:var(--dim); margin:6px 0; }
+  #relayBtn.on { border-color:#3fb950; }
   @media (max-width:700px){ main{flex-direction:column} #list{width:100%;height:45%;border-right:0;border-bottom:1px solid var(--line)} }
 </style>
 </head>
@@ -54,7 +61,23 @@
   <select id="group"><option value="">All groups</option></select>
   <input id="q" type="search" placeholder="Search channels…">
   <label style="color:var(--dim)"><input type="checkbox" id="favOnly"> ★ only</label>
+  <button id="relayBtn" title="Home relay settings">⚙ Relay</button>
 </header>
+<dialog id="relayDlg">
+  <h3 style="margin:0">Home relay</h3>
+  <p>The relay on your home PC lets this player show channels the browser would block. Set it up once with <code>relay/setup.ps1</code>, then open the link it prints on each device.</p>
+  <label for="relayUrl">Relay address</label>
+  <input id="relayUrl" placeholder="https://your-pc.tailxxxx.ts.net">
+  <label for="relayKey">Secret key</label>
+  <input id="relayKey" type="password" autocomplete="off">
+  <p id="relayMsg"></p>
+  <div class="row">
+    <button id="relaySave">Save &amp; test</button>
+    <button id="relayLink">Copy setup link</button>
+    <button id="relayClear">Remove</button>
+    <button id="relayClose" style="margin-left:auto">Close</button>
+  </div>
+</dialog>
 <main>
   <div id="list"></div>
   <div id="stage">
@@ -63,7 +86,7 @@
       <span id="status">Pick a channel.</span>
       <button id="fav">☆ Favourite</button>
       <button id="copy">Copy stream URL</button>
-      <button id="vlc" title="Downloads a one-channel .m3u you can open in VLC">Open in VLC (.m3u)</button>
+      <button id="vlc" title="Downloads a one-channel .m3u file; open it with VLC">Download for VLC</button>
     </div>
   </div>
 </main>
@@ -82,7 +105,12 @@ function parseM3U(text){
     if (line.startsWith('#EXTINF')) {
       const attr = k => (line.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
       meta = { name: line.slice(line.lastIndexOf(',') + 1).trim(), logo: attr('tvg-logo'),
-               group: attr('group-title') || 'Undefined', id: attr('tvg-id') };
+               group: attr('group-title') || 'Undefined', id: attr('tvg-id'),
+               ua: attr('http-user-agent'), ref: attr('http-referrer') };
+    } else if (line.startsWith('#EXTVLCOPT:') && meta) {
+      const [k, ...v] = line.slice(11).split('='); const val = v.join('=').trim();
+      if (k === 'http-user-agent') meta.ua = val;
+      if (k === 'http-referrer') meta.ref = val;
     } else if (line && !line.startsWith('#') && meta) {
       out.push({ ...meta, url: line }); meta = null;
     }
@@ -131,21 +159,90 @@ function renderMore(){
 
 function status(msg, err){ $('status').textContent = msg; $('status').className = err ? 'err' : ''; }
 
+// ---- home relay ----
+let relay = store.get('relay', null); // { url, key }
+function relayFor(c){
+  const p = new URLSearchParams({ u: c.url, k: relay.key });
+  if (c.ua) p.set('ua', c.ua);
+  if (c.ref) p.set('ref', c.ref);
+  return relay.url.replace(/\/+$/, '') + '/p?' + p;
+}
+function showRelayState(){ $('relayBtn').classList.toggle('on', !!relay); $('relayBtn').textContent = relay ? '⚙ Relay ✓' : '⚙ Relay'; }
+
+let playToken = 0;
 function play(c){
-  current = c; const v = $('v');
+  current = c; const v = $('v'); const token = ++playToken;
   $('fav').textContent = favs.has(c.url) ? '★ Favourited' : '☆ Favourite';
-  status('Loading ' + c.name + '…');
-  if (hls) { hls.destroy(); hls = null; }
-  const fail = why => status(`${c.name}: ${why}. The stream may be offline or block browsers — try "Open in VLC".`, true);
-  if (/\.m3u8?(\?|$)/i.test(c.url) && window.Hls && Hls.isSupported()) {
-    hls = new Hls(); hls.loadSource(c.url); hls.attachMedia(v);
-    hls.on(Hls.Events.MANIFEST_PARSED, () => { v.play().catch(()=>{}); status('Playing: ' + c.name); });
-    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) { fail(d.details || 'stream error'); hls.destroy(); hls = null; } });
+  // The browser can't fetch http:// from an https page, and can't send custom headers: those go via the relay.
+  const mustRelay = (location.protocol === 'https:' && c.url.startsWith('http:')) || !!c.ua || !!c.ref;
+  if (mustRelay && !relay) {
+    stop(); return status(`${c.name}: this channel needs the home relay (⚙ Relay) or VLC.`, true);
+  }
+  attempt(c, mustRelay, token);
+}
+
+function stop(){ if (hls) { hls.destroy(); hls = null; } const v = $('v'); v.onerror = null; v.removeAttribute('src'); v.load(); }
+
+function attempt(c, viaRelay, token){
+  stop(); const v = $('v');
+  const src = viaRelay ? relayFor(c) : c.url;
+  const tag = viaRelay ? ' (via home relay)' : '';
+  status('Loading ' + c.name + tag + '…');
+  let done = false;
+  const fail = why => {
+    if (done || token !== playToken) return; done = true;
+    if (!viaRelay && relay) return attempt(c, true, token);
+    status(`${c.name}: ${why}. The stream may be offline${relay ? '' : ', or blocked in browsers (set up ⚙ Relay)'} — or try "Download for VLC".`, true);
+    stop();
+  };
+  const ok = () => { if (token === playToken) status('Playing: ' + c.name + tag); };
+  const plainFile = /\.(mp4|webm|ogg|mp3|aac)(\?|$)/i.test(c.url);
+  if (!plainFile && window.Hls && Hls.isSupported()) {
+    hls = new Hls(); hls.loadSource(src); hls.attachMedia(v);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => { v.play().catch(()=>{}); ok(); });
+    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) fail(d.details || 'stream error'); });
   } else {
-    v.src = c.url; v.play().then(() => status('Playing: ' + c.name)).catch(() => {});
-    v.onerror = () => fail('can\'t play this format');
+    v.src = src; v.play().then(ok).catch(() => {});
+    v.onerror = () => fail('can\'t play this stream');
   }
 }
+
+function openRelay(){
+  $('relayUrl').value = relay?.url || ''; $('relayKey').value = relay?.key || ''; $('relayMsg').textContent = '';
+  $('relayDlg').showModal();
+}
+async function testRelay(r){
+  try { const res = await fetch(r.url.replace(/\/+$/, '') + '/ping?k=' + encodeURIComponent(r.key));
+        return res.ok ? 'ok' : (res.status === 403 ? 'wrong key' : 'HTTP ' + res.status); }
+  catch { return 'not reachable (is the home PC on?)'; }
+}
+$('relayBtn').onclick = openRelay;
+$('relayClose').onclick = () => $('relayDlg').close();
+$('relaySave').onclick = async () => {
+  const r = { url: $('relayUrl').value.trim(), key: $('relayKey').value.trim() };
+  if (!/^https?:\/\//.test(r.url) || !r.key) return $('relayMsg').textContent = 'Enter the relay address and key.';
+  $('relayMsg').textContent = 'Testing…';
+  const t = await testRelay(r);
+  if (t === 'ok') { relay = r; store.set('relay', r); showRelayState(); $('relayMsg').textContent = '✓ Connected and saved.'; }
+  else $('relayMsg').textContent = '✗ ' + t + '. Not saved.';
+};
+$('relayLink').onclick = () => {
+  if (!relay) return $('relayMsg').textContent = 'Save a working relay first.';
+  const link = location.origin + location.pathname + '#relay=' + encodeURIComponent(relay.url) + '&key=' + encodeURIComponent(relay.key);
+  navigator.clipboard.writeText(link).then(() => $('relayMsg').textContent = 'Copied. Open it on your other devices (keep it private).');
+};
+$('relayClear').onclick = () => { relay = null; try { localStorage.removeItem('relay'); } catch {} showRelayState(); $('relayMsg').textContent = 'Removed from this device.'; };
+
+// Setup link: #relay=<url>&key=<key> saves the relay on this device, then hides the key from the address bar.
+(function importRelayFromLink(){
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get('relay') && h.get('key')) {
+    relay = { url: h.get('relay'), key: h.get('key') }; store.set('relay', relay);
+    history.replaceState(null, '', location.pathname + location.search);
+    testRelay(relay).then(t => status(t === 'ok' ? 'Home relay connected on this device.' : 'Relay saved, but test failed: ' + t, t !== 'ok'));
+  }
+  showRelayState();
+})();
 
 function esc(s){ return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
 
@@ -160,7 +257,8 @@ $('fav').onclick = () => { if (!current) return;
   store.set('favs', [...favs]); $('fav').textContent = favs.has(current.url) ? '★ Favourited' : '☆ Favourite'; };
 $('copy').onclick = () => current && navigator.clipboard.writeText(current.url).then(() => status('Copied stream URL.'));
 $('vlc').onclick = () => { if (!current) return;
-  const blob = new Blob([`#EXTM3U\n#EXTINF:-1,${current.name}\n${current.url}\n`], { type: 'audio/x-mpegurl' });
+  const opts = (current.ua ? `#EXTVLCOPT:http-user-agent=${current.ua}\n` : '') + (current.ref ? `#EXTVLCOPT:http-referrer=${current.ref}\n` : '');
+  const blob = new Blob([`#EXTM3U\n#EXTINF:-1,${current.name}\n${opts}${current.url}\n`], { type: 'audio/x-mpegurl' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
   a.download = current.name.replace(/[^\w ]+/g, '').trim() + '.m3u'; a.click(); };
 
