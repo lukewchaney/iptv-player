@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPTV Player</title>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
+<style>
+  :root { --bg:#111418; --panel:#1a1f26; --line:#2a313b; --text:#e6e9ee; --dim:#8b95a3; --accent:#4ea1ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; gap:8px; padding:10px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; align-items:center; }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  select, input, button { background:#0d1014; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; }
+  input[type=search] { flex:1; min-width:160px; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  main { flex:1; display:flex; min-height:0; }
+  #list { width:340px; overflow-y:auto; border-right:1px solid var(--line); }
+  .ch { display:flex; align-items:center; gap:10px; padding:6px 10px; cursor:pointer; border-bottom:1px solid #1d232b; }
+  .ch:hover { background:#1f262f; } .ch.active { background:#203048; }
+  .ch img { width:40px; height:28px; object-fit:contain; background:#0b0e12; border-radius:4px; flex:none; }
+  .ch .n { font-weight:600; } .ch .g { color:var(--dim); font-size:12px; }
+  #more { display:block; width:calc(100% - 20px); margin:10px; }
+  #stage { flex:1; display:flex; flex-direction:column; min-width:0; }
+  video { flex:1; width:100%; background:#000; min-height:0; }
+  #info { padding:10px; background:var(--panel); border-top:1px solid var(--line); display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  #status { color:var(--dim); flex:1; min-width:200px; }
+  #status.err { color:#ff7b72; }
+  @media (max-width:700px){ main{flex-direction:column} #list{width:100%;height:45%;border-right:0;border-bottom:1px solid var(--line)} }
+</style>
+</head>
+<body>
+<header>
+  <h1>📺 IPTV Player</h1>
+  <select id="source" title="Playlist">
+    <option value="https://iptv-org.github.io/iptv/index.m3u">All channels (big)</option>
+    <option value="https://iptv-org.github.io/iptv/countries/us.m3u" selected>Country: USA</option>
+    <option value="https://iptv-org.github.io/iptv/countries/uk.m3u">Country: UK</option>
+    <option value="https://iptv-org.github.io/iptv/countries/ca.m3u">Country: Canada</option>
+    <option value="https://iptv-org.github.io/iptv/countries/au.m3u">Country: Australia</option>
+    <option value="https://iptv-org.github.io/iptv/countries/de.m3u">Country: Germany</option>
+    <option value="https://iptv-org.github.io/iptv/countries/fr.m3u">Country: France</option>
+    <option value="https://iptv-org.github.io/iptv/countries/jp.m3u">Country: Japan</option>
+    <option value="https://iptv-org.github.io/iptv/categories/news.m3u">Category: News</option>
+    <option value="https://iptv-org.github.io/iptv/categories/sports.m3u">Category: Sports</option>
+    <option value="https://iptv-org.github.io/iptv/categories/movies.m3u">Category: Movies</option>
+    <option value="https://iptv-org.github.io/iptv/categories/music.m3u">Category: Music</option>
+    <option value="https://iptv-org.github.io/iptv/categories/documentary.m3u">Category: Documentary</option>
+    <option value="https://iptv-org.github.io/iptv/categories/kids.m3u">Category: Kids</option>
+    <option value="https://iptv-org.github.io/iptv/categories/animation.m3u">Category: Animation</option>
+    <option value="https://iptv-org.github.io/iptv/categories/classic.m3u">Category: Classic</option>
+    <option value="custom">Custom playlist URL…</option>
+  </select>
+  <select id="group"><option value="">All groups</option></select>
+  <input id="q" type="search" placeholder="Search channels…">
+  <label style="color:var(--dim)"><input type="checkbox" id="favOnly"> ★ only</label>
+</header>
+<main>
+  <div id="list"></div>
+  <div id="stage">
+    <video id="v" controls autoplay playsinline></video>
+    <div id="info">
+      <span id="status">Pick a channel.</span>
+      <button id="fav">☆ Favourite</button>
+      <button id="copy">Copy stream URL</button>
+      <button id="vlc" title="Downloads a one-channel .m3u you can open in VLC">Open in VLC (.m3u)</button>
+    </div>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const store = { get(k,d){ try{ return JSON.parse(localStorage.getItem(k)) ?? d; }catch{ return d; } },
+                set(k,v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch{} } };
+let channels = [], filtered = [], shown = 0, current = null, hls = null;
+let favs = new Set(store.get('favs', []));
+const PAGE = 300;
+
+function parseM3U(text){
+  const out = []; let meta = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('#EXTINF')) {
+      const attr = k => (line.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
+      meta = { name: line.slice(line.lastIndexOf(',') + 1).trim(), logo: attr('tvg-logo'),
+               group: attr('group-title') || 'Undefined', id: attr('tvg-id') };
+    } else if (line && !line.startsWith('#') && meta) {
+      out.push({ ...meta, url: line }); meta = null;
+    }
+  }
+  return out;
+}
+
+async function load(url){
+  $('list').innerHTML = '<div style="padding:12px;color:var(--dim)">Loading playlist…</div>';
+  try {
+    const r = await fetch(url); if (!r.ok) throw new Error('HTTP ' + r.status);
+    channels = parseM3U(await r.text());
+    const groups = [...new Set(channels.flatMap(c => c.group.split(';')))].sort();
+    $('group').innerHTML = '<option value="">All groups</option>' + groups.map(g => `<option>${esc(g)}</option>`).join('');
+    store.set('source', url);
+    applyFilter();
+  } catch (e) {
+    $('list').innerHTML = `<div style="padding:12px;color:#ff7b72">Couldn't load playlist: ${esc(e.message)}</div>`;
+  }
+}
+
+function applyFilter(){
+  const q = $('q').value.toLowerCase(), g = $('group').value, fo = $('favOnly').checked;
+  filtered = channels.filter(c => (!q || c.name.toLowerCase().includes(q)) &&
+                                  (!g || c.group.split(';').includes(g)) && (!fo || favs.has(c.url)));
+  $('list').innerHTML = ''; shown = 0; renderMore();
+}
+
+function renderMore(){
+  $('more')?.remove();
+  const frag = document.createDocumentFragment();
+  for (const c of filtered.slice(shown, shown + PAGE)) {
+    const d = document.createElement('div'); d.className = 'ch' + (current === c ? ' active' : '');
+    d.innerHTML = `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(c.logo)}" onerror="this.style.visibility='hidden'">
+      <div><div class="n">${favs.has(c.url) ? '★ ' : ''}${esc(c.name)}</div><div class="g">${esc(c.group)}</div></div>`;
+    d.onclick = () => { document.querySelector('.ch.active')?.classList.remove('active'); d.classList.add('active'); play(c); };
+    frag.appendChild(d);
+  }
+  shown += PAGE; $('list').appendChild(frag);
+  if (!filtered.length) $('list').innerHTML = '<div style="padding:12px;color:var(--dim)">No channels.</div>';
+  if (shown < filtered.length) {
+    const b = document.createElement('button'); b.id = 'more';
+    b.textContent = `Show more (${filtered.length - shown} left)`; b.onclick = renderMore; $('list').appendChild(b);
+  }
+}
+
+function status(msg, err){ $('status').textContent = msg; $('status').className = err ? 'err' : ''; }
+
+function play(c){
+  current = c; const v = $('v');
+  $('fav').textContent = favs.has(c.url) ? '★ Favourited' : '☆ Favourite';
+  status('Loading ' + c.name + '…');
+  if (hls) { hls.destroy(); hls = null; }
+  const fail = why => status(`${c.name}: ${why}. The stream may be offline or block browsers — try "Open in VLC".`, true);
+  if (/\.m3u8?(\?|$)/i.test(c.url) && window.Hls && Hls.isSupported()) {
+    hls = new Hls(); hls.loadSource(c.url); hls.attachMedia(v);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => { v.play().catch(()=>{}); status('Playing: ' + c.name); });
+    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) { fail(d.details || 'stream error'); hls.destroy(); hls = null; } });
+  } else {
+    v.src = c.url; v.play().then(() => status('Playing: ' + c.name)).catch(() => {});
+    v.onerror = () => fail('can\'t play this format');
+  }
+}
+
+function esc(s){ return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+
+$('source').onchange = e => {
+  let url = e.target.value;
+  if (url === 'custom') { url = prompt('Playlist URL (.m3u):', store.get('custom', '')); if (!url) return; store.set('custom', url); }
+  load(url);
+};
+$('q').oninput = applyFilter; $('group').onchange = applyFilter; $('favOnly').onchange = applyFilter;
+$('fav').onclick = () => { if (!current) return;
+  favs.has(current.url) ? favs.delete(current.url) : favs.add(current.url);
+  store.set('favs', [...favs]); $('fav').textContent = favs.has(current.url) ? '★ Favourited' : '☆ Favourite'; };
+$('copy').onclick = () => current && navigator.clipboard.writeText(current.url).then(() => status('Copied stream URL.'));
+$('vlc').onclick = () => { if (!current) return;
+  const blob = new Blob([`#EXTM3U\n#EXTINF:-1,${current.name}\n${current.url}\n`], { type: 'audio/x-mpegurl' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = current.name.replace(/[^\w ]+/g, '').trim() + '.m3u'; a.click(); };
+
+const saved = store.get('source', null);
+if (saved && [...$('source').options].some(o => o.value === saved)) $('source').value = saved;
+load(saved || $('source').value);
+</script>
+</body>
+</html>
