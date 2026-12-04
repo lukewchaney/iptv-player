@@ -18,14 +18,11 @@ if (-not (Test-Path $configPath)) {
 $config = Get-Content $configPath -Raw | ConvertFrom-Json
 $port = $config.port
 
-$node = (Get-Command node -ErrorAction Stop).Source
-$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless `"$node`" `"$(Join-Path $dir 'relay.js')`"" -WorkingDirectory $dir
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName 'IPTV Relay' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-Stop-ScheduledTask -TaskName 'IPTV Relay' -ErrorAction SilentlyContinue
-Start-ScheduledTask -TaskName 'IPTV Relay'
-Start-Sleep -Seconds 2
+# Start with Windows, before log-in (needs one admin "Yes" prompt).
+Remove-Item (Join-Path $env:TEMP 'iptv_relay_startup.txt') -ErrorAction SilentlyContinue
+Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $dir 'install-startup.ps1')`"", '-User', $env:USERNAME
+if (-not (Test-Path (Join-Path $env:TEMP 'iptv_relay_startup.txt'))) { Write-Warning "Startup task wasn't installed (admin prompt declined?)." }
+Start-Sleep -Seconds 3
 try { Invoke-WebRequest "http://127.0.0.1:$port/health" -UseBasicParsing | Out-Null; Write-Host "Relay is running (starts with Windows)." }
 catch { Write-Warning "Relay didn't answer on port $port. Try: node `"$(Join-Path $dir 'relay.js')`" to see the error." }
 

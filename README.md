@@ -18,14 +18,14 @@ Watch the free public TV channels collected by [iptv-org/iptv](https://github.co
    ```powershell
    & "C:\Users\lukew\Documents\IPTV Player\relay\setup.ps1"
    ```
-   It makes a secret key (`relay/config.json`, never committed), starts the relay hidden with Windows, turns on Funnel, and copies a **setup link** to the clipboard.
+   It makes a secret key (`relay/config.json`, never committed), starts the relay with Windows (before log-in; one admin prompt), turns on Funnel, and copies a **setup link** to the clipboard.
 4. Open the setup link once on each phone / laptop / TV browser. The ⚙ Relay button turns green (✓) when connected. Keep the link private: it contains the key.
 
 To get the link again later, open ⚙ Relay on a device that's already set up → **Copy setup link**.
 
 ## Limits
 
-- The home PC must be on and awake (set Windows sleep to "Never" when plugged in).
+- The home PC must be on and awake (set Windows sleep to "Never" when plugged in). After a sleep it resumes on wake; after a restart it starts before log-in. Check: `https://<your-pc>.ts.net/health` shows "ok".
 - Video sent through the relay uses your home upload speed (about 3–5 Mbps per HD channel) and Tailscale Funnel's speed limits.
 - Channels that are offline, or only available in their own country, still won't play.
 
