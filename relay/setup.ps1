@@ -18,6 +18,15 @@ if (-not (Test-Path $configPath)) {
 $config = Get-Content $configPath -Raw | ConvertFrom-Json
 $port = $config.port
 
+# FFmpeg converts formats browsers can't play (rtmp, rtsp, raw .ts/.flv). Store its full path: the startup task's PATH may differ.
+$ff = Get-Command ffmpeg -ErrorAction SilentlyContinue
+if (-not $ff) { Write-Warning "FFmpeg not found (winget install Gyan.FFmpeg). The relay works without it, but can't convert rtmp/rtsp/.ts/.flv channels." }
+elseif ($config.ffmpeg -ne $ff.Source) {
+    $config | Add-Member -NotePropertyName ffmpeg -NotePropertyValue $ff.Source -Force
+    $config | ConvertTo-Json | Out-File -Encoding ascii $configPath
+    Write-Host "FFmpeg: $($ff.Source)"
+}
+
 # Start with Windows, before log-in (needs one admin "Yes" prompt).
 Remove-Item (Join-Path $env:TEMP 'iptv_relay_startup.txt') -ErrorAction SilentlyContinue
 Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $dir 'install-startup.ps1')`"", '-User', $env:USERNAME

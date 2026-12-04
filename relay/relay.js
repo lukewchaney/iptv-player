@@ -78,6 +78,132 @@ function rewritePlaylist(text, base, extra) {
   }).join('\n');
 }
 
+// ---------- converter: formats browsers can't play (rtmp, rtsp, raw .ts/.flv, odd codecs) -> HLS via FFmpeg ----------
+const { spawn, execFile } = require('child_process');
+const os = require('os');
+const FFMPEG = cfg.ffmpeg || 'ffmpeg';
+const FFPROBE = cfg.ffprobe || path.join(path.dirname(FFMPEG), path.basename(FFMPEG).replace(/ffmpeg/i, 'ffprobe'));
+const WORK = path.join(os.tmpdir(), 'iptv-relay');
+const MAX_SESSIONS = cfg.maxConversions || 3;
+const IDLE_MS = 45_000;
+const sessions = new Map(); // id -> { id, src, dir, proc, last, error, started }
+const bySource = new Map(); // source key -> id
+fs.rmSync(WORK, { recursive: true, force: true });
+fs.mkdirSync(WORK, { recursive: true });
+
+async function checkSource(u) {
+  let url; try { url = new URL(u); } catch { throw new Error('bad url'); }
+  if (!['http:', 'https:', 'rtmp:', 'rtmps:', 'rtsp:', 'mms:', 'mmsh:'].includes(url.protocol)) throw new Error('unsupported protocol');
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const addrs = net.isIP(host) ? [{ address: host, family: net.isIP(host) }] : await dns.promises.lookup(host, { all: true });
+  if (!addrs.length || addrs.some(a => isBlocked(a.address, a.family))) throw new Error('blocked address');
+  return url.href;
+}
+
+function probeVideoCodec(src, inputArgs) {
+  return new Promise(resolve => {
+    execFile(FFPROBE, ['-v', 'error', ...inputArgs, '-select_streams', 'v:0', '-show_entries', 'stream=codec_name',
+      '-of', 'csv=p=0', src], { timeout: 15000, windowsHide: true }, (err, out) => resolve(err ? '' : String(out).trim()));
+  });
+}
+
+function endSession(s) {
+  sessions.delete(s.id);
+  if (bySource.get(s.key) === s.id) bySource.delete(s.key);
+  try { s.proc?.kill('SIGKILL'); } catch {}
+  setTimeout(() => fs.rm(s.dir, { recursive: true, force: true }, () => {}), 2000);
+}
+
+setInterval(() => { for (const s of sessions.values()) if (Date.now() - s.last > IDLE_MS) endSession(s); }, 10_000).unref();
+
+async function startSession(src, ua, ref, insecure = false) {
+  const key = crypto.createHash('sha256').update([src, ua, ref, insecure].join('\n')).digest('hex');
+  const existing = sessions.get(bySource.get(key));
+  if (existing && !existing.dead) { existing.last = Date.now(); return existing; }
+  if (existing) endSession(existing);
+  while (sessions.size >= MAX_SESSIONS) endSession([...sessions.values()].sort((a, b) => a.last - b.last)[0]);
+
+  const id = crypto.randomBytes(16).toString('hex');
+  const dir = path.join(WORK, id);
+  fs.mkdirSync(dir);
+  const s = { id, key, src, dir, proc: null, last: Date.now(), error: '', started: Date.now() };
+  sessions.set(id, s); bySource.set(key, id);
+
+  const inputArgs = ['-protocol_whitelist', 'http,https,tcp,tls,crypto,rtmp,rtmps,rtsp,rtp,udp,mmsh,mmst,httpproxy,data'];
+  if (/^https?:/.test(src)) {
+    inputArgs.push('-user_agent', ua || DEFAULT_UA);
+    if (ref) inputArgs.push('-headers', `Referer: ${ref}\r\n`);
+    inputArgs.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    // FFmpeg's certificate list misses some that Windows trusts; only used after a certificate error (public video only).
+    if (insecure) inputArgs.push('-tls_verify', '0');
+  }
+  if (/^rtsp:/.test(src)) inputArgs.push('-rtsp_transport', 'tcp');
+  const vcodec = await probeVideoCodec(src, inputArgs);
+  // H.264 passes straight through (light on the PC); anything else is re-encoded so every browser can play it.
+  const video = !vcodec || vcodec === 'h264' ? ['-c:v', 'copy']
+    : ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-crf', '23', '-g', '50'];
+  const args = ['-hide_banner', '-loglevel', 'error', ...inputArgs, '-i', src,
+    '-map', '0:v:0?', '-map', '0:a:0?', ...video, '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+    '-f', 'hls', '-hls_time', '4', '-hls_list_size', '8',
+    '-hls_flags', 'delete_segments+independent_segments+omit_endlist',
+    '-hls_segment_filename', path.join(dir, 'seg_%05d.ts'), path.join(dir, 'index.m3u8')];
+  if (!sessions.has(id)) return s; // ended while probing
+  s.proc = spawn(FFMPEG, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  s.proc.stderr.on('data', d => { s.error = (s.error + d).slice(-500); });
+  s.proc.on('error', e => { s.error = 'ffmpeg: ' + e.message; });
+  s.proc.on('exit', code => { s.proc = null; if (!s.error) s.error = `stream ended (ffmpeg exit ${code})`; s.dead = true; });
+  console.log(`convert ${id.slice(0, 8)} (${vcodec || 'unknown'} video): ${src}`);
+  return s;
+}
+
+async function waitForPlaylist(s, ms) {
+  const file = path.join(s.dir, 'index.m3u8');
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise(r => setTimeout(r, 500))) {
+    if (fs.existsSync(file) && /#EXTINF/.test(fs.readFileSync(file, 'utf8'))) return true;
+    if (s.dead) return false;
+  }
+  return false;
+}
+
+async function handleConvert(req, res, url) {
+  const q = url.searchParams;
+  // /x/<session id>/<file> : the session id (random, 128-bit) is the permission for its files
+  const m = /^\/x\/([0-9a-f]{32})\/(index\.m3u8|seg_\d{5}\.ts)$/.exec(url.pathname);
+  if (m) {
+    const s = sessions.get(m[1]);
+    if (!s) return send(res, 404, 'conversion ended');
+    s.last = Date.now();
+    const file = path.join(s.dir, m[2]);
+    fs.readFile(file, (err, data) => {
+      if (err) return send(res, 404, 'not ready');
+      res.writeHead(200, { ...CORS, 'Cache-Control': 'no-store',
+        'Content-Type': m[2].endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp2t' });
+      res.end(data);
+    });
+    return;
+  }
+  // /x?u=...&k=... : start (or reuse) a conversion, then send its playlist
+  if (url.pathname !== '/x') return send(res, 404, 'not found');
+  if (!keyOk(q.get('k'))) return send(res, 403, 'wrong or missing key');
+  let src;
+  try { src = await checkSource(q.get('u')); }
+  catch (e) { return send(res, e.message === 'blocked address' ? 403 : 400, e.message); }
+  let s = await startSession(src, q.get('ua') || '', q.get('ref') || '');
+  let ready = await waitForPlaylist(s, 30_000);
+  if (!ready && /certificate/i.test(s.error) && /^https:/.test(src)) {
+    endSession(s);
+    s = await startSession(src, q.get('ua') || '', q.get('ref') || '', true);
+    ready = await waitForPlaylist(s, 30_000);
+  }
+  if (!ready) {
+    const why = s.error || 'no video after 30 s';
+    endSession(s);
+    return send(res, 502, 'could not convert: ' + why);
+  }
+  res.writeHead(302, { ...CORS, Location: `x/${s.id}/index.m3u8`, 'Cache-Control': 'no-store' });
+  res.end();
+}
+
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Range',
@@ -94,6 +220,9 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://relay');
   const q = url.searchParams;
   if (url.pathname === '/health') return send(res, 200, 'ok');
+  if (url.pathname === '/x' || url.pathname.startsWith('/x/')) {
+    return handleConvert(req, res, url).catch(e => { if (!res.headersSent) send(res, 500, 'convert: ' + e.message); });
+  }
   if (!keyOk(q.get('k'))) return send(res, 403, 'wrong or missing key');
   if (url.pathname === '/ping') return send(res, 200, 'ok');
   if (url.pathname !== '/p' || req.method !== 'GET') return send(res, 404, 'not found');

@@ -165,12 +165,15 @@ function status(msg, err){ $('status').textContent = msg; $('status').className 
 
 // ---- home relay ----
 let relay = store.get('relay', null); // { url, key }
-function relayFor(c){
+// mode 'p' = pass the stream through; 'x' = convert it with FFmpeg on the home PC
+function relayFor(c, mode){
   const p = new URLSearchParams({ u: c.url, k: relay.key });
   if (c.ua) p.set('ua', c.ua);
   if (c.ref) p.set('ref', c.ref);
-  return relay.url.replace(/\/+$/, '') + '/p?' + p;
+  return relay.url.replace(/\/+$/, '') + '/' + mode + '?' + p;
 }
+// Formats no browser can play, even through the plain relay.
+const needsConvert = c => /^(rtmps?|rtsp|mmsh?):/i.test(c.url) || /\.(ts|flv)(\?|$)/i.test(c.url.split('#')[0]);
 function showRelayState(){ $('relayBtn').classList.toggle('on', !!relay); $('relayBtn').textContent = relay ? '⚙ Relay ✓' : '⚙ Relay'; }
 
 let playToken = 0;
@@ -178,33 +181,41 @@ function play(c){
   current = c; const v = $('v'); const token = ++playToken;
   $('fav').textContent = favs.has(c.url) ? '★ Favourited' : '☆ Favourite';
   // The browser can't fetch http:// from an https page, and can't send custom headers: those go via the relay.
-  const mustRelay = (location.protocol === 'https:' && c.url.startsWith('http:')) || !!c.ua || !!c.ref;
+  const convert = needsConvert(c);
+  const mustRelay = convert || (location.protocol === 'https:' && c.url.startsWith('http:')) || !!c.ua || !!c.ref;
   if (mustRelay && !relay) {
     stop(); return status(`${c.name}: this channel needs the home relay (⚙ Relay) or VLC.`, true);
   }
-  attempt(c, mustRelay, token);
+  attempt(c, convert ? 'x' : mustRelay ? 'p' : 'direct', token);
 }
 
 function stop(){ if (hls) { hls.destroy(); hls = null; } const v = $('v'); v.onerror = null; v.removeAttribute('src'); v.load(); }
 
-function attempt(c, viaRelay, token){
+// Order of tries: direct -> home relay ('p') -> home relay converts it ('x').
+function attempt(c, mode, token){
   stop(); const v = $('v');
-  const src = viaRelay ? relayFor(c) : c.url;
-  const tag = viaRelay ? ' (via home relay)' : '';
-  status('Loading ' + c.name + tag + '…');
+  const src = mode === 'direct' ? c.url : relayFor(c, mode);
+  const tag = mode === 'p' ? ' (via home relay)' : mode === 'x' ? ' (converted by home relay)' : '';
+  status(mode === 'x' ? `Converting ${c.name} on the home PC… (can take up to 30 s)` : 'Loading ' + c.name + tag + '…');
   let done = false;
-  const fail = why => {
+  const fail = (why, d) => {
     if (done || token !== playToken) return; done = true;
-    if (!viaRelay && relay) return attempt(c, true, token);
-    status(`${c.name}: ${why}. The stream may be offline${relay ? '' : ', or blocked in browsers (set up ⚙ Relay)'} — or try "Download for VLC".`, true);
+    if (relay && mode === 'direct') return attempt(c, 'p', token);
+    // The relay reached the source but the browser can't play what came back: convert it.
+    // (An error code from the source means it's offline; converting wouldn't help.)
+    const sourceDown = d && d.details === 'manifestLoadError' && d.response && d.response.code >= 400;
+    if (relay && mode === 'p' && !sourceDown) return attempt(c, 'x', token);
+    status(`${c.name}: ${why}. The stream is probably offline or blocked in your region${relay ? '' : ' (or blocked in browsers: set up ⚙ Relay)'}.`, true);
     stop();
   };
   const ok = () => { if (token === playToken) status('Playing: ' + c.name + tag); };
-  const plainFile = /\.(mp4|webm|ogg|mp3|aac)(\?|$)/i.test(c.url);
+  const plainFile = mode !== 'x' && /\.(mp4|webm|ogg|mp3|aac)(\?|$)/i.test(c.url);
   if (!plainFile && window.Hls && Hls.isSupported()) {
-    hls = new Hls(); hls.loadSource(src); hls.attachMedia(v);
+    // Converting starts FFmpeg first, so give the first playlist time to appear.
+    hls = new Hls(mode === 'x' ? { manifestLoadingTimeOut: 60000, manifestLoadingMaxRetry: 0 } : {});
+    hls.loadSource(src); hls.attachMedia(v);
     hls.on(Hls.Events.MANIFEST_PARSED, () => { v.play().catch(()=>{}); ok(); });
-    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) fail(d.details || 'stream error'); });
+    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) fail(d.details || 'stream error', d); });
   } else {
     v.src = src; v.play().then(ok).catch(() => {});
     v.onerror = () => fail('can\'t play this stream');

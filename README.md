@@ -32,5 +32,6 @@ To get the link again later, open ⚙ Relay on a device that's already set up �
 ## Relay details
 
 - `relay/relay.js` — no dependencies. Endpoints: `/health`, `/ping?k=KEY`, `/p?u=URL&k=KEY[&ua=…&ref=…]`. Rewrites HLS playlists so every chunk goes through the relay, and passes on the user-agent/referrer some channels need.
+- `/x?u=URL&k=KEY` — **converter**: FFmpeg (path in `config.json`) turns formats browsers can't play (rtmp, rtsp, raw .ts/.flv, non-H.264 video) into a live HLS stream at `/x/<session>/index.m3u8`. H.264 is copied (light on the PC), other video is re-encoded. Up to 3 at once; a conversion stops 45 s after nobody is watching. The player tries: direct → relay → converter.
 - It refuses to fetch addresses on the home network or the PC itself, and every request needs the key.
 - Stop it: `Stop-ScheduledTask "IPTV Relay"`. Remove it: `Unregister-ScheduledTask "IPTV Relay"` and `tailscale funnel reset`.
