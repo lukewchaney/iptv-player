@@ -90,7 +90,7 @@
 <main>
   <div id="list"></div>
   <div id="stage">
-    <video id="v" controls autoplay playsinline></video>
+    <video id="v" controls autoplay playsinline x-webkit-airplay="allow"></video>
     <div id="info">
       <span id="status">Pick a channel.</span>
       <button id="fav">☆ Favourite</button>
@@ -185,6 +185,8 @@ function relayFor(c, mode){
 const needsConvert = c => /^(rtmps?|rtsp|mmsh?):/i.test(c.url) || /\.(ts|flv)(\?|$)/i.test(c.url.split('#')[0]);
 function showRelayState(){ $('relayBtn').classList.toggle('on', !!relay); $('relayBtn').textContent = relay ? '⚙ Relay ✓' : '⚙ Relay'; }
 
+const appleNative = (/iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
+  && !!document.createElement('video').canPlayType('application/vnd.apple.mpegurl');
 let playToken = 0;
 function play(c){
   current = c; const v = $('v'); const token = ++playToken;
@@ -219,7 +221,8 @@ function attempt(c, mode, token){
   };
   const ok = () => { if (token === playToken) status('Playing: ' + c.name + tag); };
   const plainFile = mode !== 'x' && /\.(mp4|webm|ogg|mp3|aac)(\?|$)/i.test(c.url);
-  if (!plainFile && window.Hls && Hls.isSupported()) {
+  // iPhone/iPad: use Safari's own HLS player. With hls.js, AirPlay only sends the sound to the TV.
+  if (!plainFile && !appleNative && window.Hls && Hls.isSupported()) {
     // Converting starts FFmpeg first, so give the first playlist time to appear.
     hls = new Hls(mode === 'x' ? { manifestLoadingTimeOut: 60000, manifestLoadingMaxRetry: 0 } : {});
     hls.loadSource(src); hls.attachMedia(v);
